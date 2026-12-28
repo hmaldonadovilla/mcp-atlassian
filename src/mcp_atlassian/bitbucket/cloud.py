@@ -6,10 +6,12 @@ schema, so Cloud requests are kept in this small compatibility client instead
 of mixing both API dialects in the MCP operation mixins.
 """
 
+import json as encoding
 import logging
 from collections.abc import Iterator
+from time import monotonic
 from typing import Any
-from urllib.parse import quote, urljoin, urlparse, urlunparse
+from urllib.parse import parse_qs, quote, urljoin, urlparse, urlunparse
 
 from requests import Session
 from requests.exceptions import HTTPError
@@ -100,6 +102,7 @@ class BitbucketCloudClient:
         params: dict[str, Any] | None = None,
         json: dict[str, Any] | None = None,
         raw: bool = False,
+        deadline: float | None = None,
     ) -> Any:
         """Perform one Cloud API request and return decoded data."""
         url = urljoin(self.base_url + "/", endpoint)
@@ -114,13 +117,26 @@ class BitbucketCloudClient:
             raise ValueError(
                 "Bitbucket pagination URL escaped the configured API origin"
             )
+        remaining = (
+            self.timeout
+            if deadline is None
+            else min(self.timeout, deadline - monotonic())
+        )
+        if remaining <= 0:
+            raise TimeoutError("Bitbucket Cloud branch deadline exceeded")
         response = self._session.request(
             method,
             url,
             params=params,
             json=json,
-            timeout=self.timeout,
+            timeout=remaining,
+            **({"allow_redirects": False} if deadline is not None else {}),
         )
+        if deadline is not None:
+            if monotonic() >= deadline:
+                raise TimeoutError("Bitbucket Cloud branch deadline exceeded")
+            if 300 <= response.status_code < 400:
+                raise ValueError("Unexpected Bitbucket branch redirect")
         try:
             response.raise_for_status()
         except HTTPError as exc:
@@ -283,29 +299,102 @@ class BitbucketCloudClient:
             f"repositories/{self._segment(workspace)}/"
             f"{self._segment(repository)}/refs/branches"
         )
-        fetch_limit = None if limit is None or filter else max(0, start) + max(0, limit)
-        branches = self._get_paginated(endpoint, limit=fetch_limit)
-        try:
-            default_branch = self.get_default_branch(workspace, repository)
-        except HTTPError:
-            logger.warning(
-                "Could not determine the default branch for %s/%s",
-                workspace,
-                repository,
-                exc_info=True,
+        if (
+            type(start) is not int
+            or start < 0
+            or (limit is not None and (type(limit) is not int or limit < 0))
+            or (
+                filter is not None
+                and (not isinstance(filter, str) or any(ord(c) < 32 for c in filter))
             )
+        ):
+            raise ValueError("Invalid branch query")
+        if limit == 0:
+            return []
+        end = None if limit is None else start + limit
+        if (end or start) > 5000:
+            raise ValueError("Branch window exceeds 5000 results")
+        deadline = monotonic() + min(self.timeout, 30)
+        branches = self._branch_window(endpoint, filter, end, deadline)[start:]
+        if not branches:
+            return []
+        try:
+            repo = self._request(
+                "GET", endpoint.removesuffix("/refs/branches"), deadline=deadline
+            )
+            default_branch = repo.get("mainbranch") or {}
+        except HTTPError:
+            logger.warning("Could not determine the default branch")
         else:
-            default_name = default_branch.get("name")
             for branch in branches:
-                branch["isDefault"] = branch.get("name") == default_name
-        if filter:
-            branches = [
-                branch
-                for branch in branches
-                if filter.lower() in str(branch.get("name", "")).lower()
-            ]
-        end = None if limit is None else max(0, start) + max(0, limit)
-        return branches[max(0, start) : end]
+                branch["isDefault"] = branch["name"] == default_branch.get("name")
+        return branches
+
+    def _branch_window(
+        self, endpoint: str, pattern: str | None, end: int | None, deadline: float
+    ) -> list[dict[str, Any]]:
+        query = (
+            "name ~ " + encoding.dumps(pattern, ensure_ascii=False) if pattern else None
+        )
+        page_size = min(DEFAULT_PAGE_SIZE, end or DEFAULT_PAGE_SIZE)
+        params: dict[str, Any] = {"pagelen": page_size}
+        if query:
+            params["q"] = query
+        path = urljoin(self.base_url + "/", endpoint)
+        url = path
+        seen: set[str] = set()
+        matches: list[dict[str, Any]] = []
+        total: int | None = None
+        received = 0
+        for _ in range(min(self.max_pages, 100)):
+            if url in seen:
+                raise ValueError("Repeated Bitbucket branch page")
+            seen.add(url)
+            page = self._request("GET", url, params=params, deadline=deadline)
+            if not isinstance(page, dict) or not isinstance(page.get("values"), list):
+                raise ValueError("Incomplete Bitbucket branch page")
+            size = page.get("size", total)
+            if size is not None and (
+                type(size) is not int
+                or size < 0
+                or (total is not None and size != total)
+            ):
+                raise ValueError("Invalid Bitbucket branch count")
+            total = size
+            rows = page["values"]
+            if len(rows) > DEFAULT_PAGE_SIZE:
+                raise ValueError("Oversized Bitbucket branch page")
+            received += len(rows)
+            if total is not None and received > total:
+                raise ValueError("Invalid Bitbucket branch count")
+            previous = len(matches)
+            for row in rows:
+                if not isinstance(row, dict) or not isinstance(row.get("name"), str):
+                    raise ValueError("Invalid Bitbucket branch")
+                if not pattern or pattern.casefold() in row["name"].casefold():
+                    matches.append(row)
+                    if len(matches) == end:
+                        return matches
+            if pattern and rows and previous == len(matches):
+                raise ValueError("Bitbucket branch filter was not applied")
+            follow = page.get("next")
+            if follow is None:
+                if total is not None and total != received:
+                    raise ValueError("Incomplete Bitbucket branch results")
+                return matches
+            if not isinstance(follow, str) or not follow or not rows:
+                raise ValueError("Invalid Bitbucket branch pagination")
+            url = urljoin(path, follow)
+            parsed = urlparse(url)
+            if parsed._replace(query="") != urlparse(path):
+                raise ValueError(
+                    "Bitbucket branch pagination escaped its API origin or path"
+                )
+            supplied = parse_qs(parsed.query, keep_blank_values=True).get("q")
+            if supplied is not None and supplied != [query]:
+                raise ValueError("Bitbucket branch filter changed")
+            params = {"q": query} if query and supplied is None else {}
+        raise ValueError("Incomplete Bitbucket branch results at page limit")
 
     def get_default_branch(self, workspace: str, repository: str) -> dict[str, Any]:
         """Get the repository main branch."""

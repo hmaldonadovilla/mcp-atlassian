@@ -423,3 +423,96 @@ def test_cloud_workspace_uses_slug_as_display_name_when_name_is_absent():
     )
 
     assert workspace.name == "puratos-aem"
+
+
+def test_branch_filter_stops_on_first_page(client, session) -> None:
+    url = f"{API}/repositories/w/r/refs/branches"
+    rows = [{"name": f"Feature/{n}"} for n in range(6)]
+    session.request.side_effect = [
+        make_response({"values": rows, "next": url + "?page=2", "size": 5000}),
+        make_response({"mainbranch": rows[1]}),
+    ]
+    found = client.get_branches("w", "r", filter="feature", limit=6)
+    assert len(found) == 6 and found[1]["isDefault"]
+    assert session.request.call_count == 2
+    assert session.request.call_args_list[0].kwargs["params"] == {
+        "q": 'name ~ "feature"',
+        "pagelen": 6,
+    }
+    assert session.request.call_args_list[1].args[1].endswith("/repositories/w/r")
+
+
+def test_branch_offset_and_literal(client, session) -> None:
+    pattern = 'À"\\/Z'
+    names = [pattern + str(i) for i in range(3)]
+    session.request.side_effect = [
+        make_response({"values": [{"name": names[0]}], "next": "?page=2"}),
+        make_response({"values": [{"name": v} for v in names[1:]], "size": 3}),
+        make_response({"mainbranch": {"name": names[2]}}),
+    ]
+    assert client.get_branches("w", "r", filter=pattern.lower(), start=1, limit=2) == [
+        {"name": names[1], "isDefault": False},
+        {"name": names[2], "isDefault": True},
+    ]
+    assert session.request.call_args_list[0].kwargs["params"][
+        "q"
+    ] == "name ~ " + json.dumps(pattern.lower(), ensure_ascii=False)
+    assert (
+        session.request.call_args_list[1].kwargs["params"]["q"]
+        == session.request.call_args_list[0].kwargs["params"]["q"]
+    )
+
+
+def test_branch_limits_and_missing(client, session) -> None:
+    assert client.get_branches("w", "r", limit=0) == []
+    for args in (
+        {"limit": -1},
+        {"start": -2},
+        {"limit": True},
+        {"filter": "a\nb"},
+        {"start": 5001},
+    ):
+        with pytest.raises(ValueError):
+            client.get_branches("w", "r", **args)
+    session.request.assert_not_called()
+    session.request.return_value = make_response({"values": []})
+    assert client.get_branches("w", "r", filter="missing") == []
+    session.request.return_value = make_response({}, status=400)
+    with pytest.raises(HTTPError):
+        client.get_branches("w", "r", filter="no")
+    assert session.request.call_count == 2
+
+
+@pytest.mark.parametrize(
+    "extra",
+    [
+        {"next": "https://foreign.invalid/2.0/x"},
+        {"next": "?q=other"},
+        {"size": 2},
+        {"next": "?page=2"},
+    ],
+)
+def test_branch_pagination_fails_closed(client, session, extra) -> None:
+    session.request.return_value = make_response({"values": [{"name": "fix"}], **extra})
+    with pytest.raises(ValueError):
+        client.get_branches("w", "r", filter="fix")
+    assert session.request.call_count <= 2
+
+
+def test_branch_filter_cannot_fall_back_to_unfiltered_scan(client, session):
+    session.request.return_value = make_response(
+        {"values": [{"name": "unrelated"}], "next": "?page=2"}
+    )
+    with pytest.raises(ValueError, match="filter was not applied"):
+        client.get_branches("w", "r", filter="exact")
+    assert session.request.call_count == 1
+
+
+def test_branch_deadline_includes_network_time(client, session, monkeypatch):
+    stamps = iter((0, 0, 31))
+    monkeypatch.setattr("mcp_atlassian.bitbucket.cloud.monotonic", lambda: next(stamps))
+    session.request.return_value = make_response({"values": []})
+    with pytest.raises(TimeoutError):
+        client.get_branches("w", "r")
+    assert session.request.call_count == 1
+    assert session.request.call_args.kwargs["allow_redirects"] is False
