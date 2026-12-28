@@ -3,7 +3,8 @@ FROM ghcr.io/astral-sh/uv:0.13.6 AS uv
 FROM python:3.12-alpine AS build
 COPY --from=uv /uv /usr/local/bin/uv
 RUN --mount=type=secret,id=ca_bundle,target=/etc/ssl/cert.pem \
-    apk add --no-cache build-base
+    apk upgrade --no-cache \
+    && apk add --no-cache build-base
 WORKDIR /app
 COPY pyproject.toml uv.lock README.md ./
 RUN --mount=type=secret,id=ca_bundle \
@@ -16,7 +17,8 @@ RUN --mount=type=secret,id=ca_bundle \
 
 FROM python:3.12-alpine
 RUN --mount=type=secret,id=ca_bundle,target=/etc/ssl/cert.pem \
-    apk add --no-cache libstdc++ \
+    apk upgrade --no-cache \
+    && apk add --no-cache libstdc++ \
     && addgroup -g 10001 app \
     && adduser -D -u 10001 -G app app
 WORKDIR /app
