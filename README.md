@@ -129,12 +129,19 @@ See [CONTRIBUTING.md](CONTRIBUTING.md) for development setup.
 MIT - See [LICENSE](LICENSE). Not an official Atlassian product.
 
 
+## Fork release 0.23.1+puratos.2
+
+Bitbucket Cloud branch filtering uses the provider query and stops once the
+requested window is complete. Page, row and elapsed-time limits also apply when
+the caller omits a limit. The frozen dependencies update dnspython, oauthlib
+and soupsieve. Server and Data Center branch traversal stays unchanged.
+
 ## Fork security baseline (28 October 2026)
 
 This fork tracks the complete upstream **v0.23.1** security baseline, commit
 `5be93a041385e2ba076478787946d93ae02c663f`, while retaining its Bitbucket
 Cloud/Server/DC tools and optional Prometheus endpoint. The downstream package
-version is `0.23.1+puratos.1` (OCI tag `0.23.1-puratos.1`). Consume this fork by
+version is `0.23.1+puratos.2`. Consume this fork by
 an immutable Git revision or reviewed image digest. This is a source upgrade,
 not a version-only workaround for a scanner. Jira default-field ordering also
 includes upstream fix `0a5d2427144d72f5aade07d4fabd385421cec401`, so registered
